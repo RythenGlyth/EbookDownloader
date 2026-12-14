@@ -51,7 +51,7 @@ const configPath = resolveConfigPath();
 let savedConfig = {};
 if (fs.existsSync(configPath)) {
     try {
-        const rawConfig = fs.readFileSync(configPath, 'utf-8').replace(/^\uFEFF/, '');
+        const rawConfig = fs.readFileSync(configPath, 'utf-8').replace(/^\uFEFF/, '').trim();
         savedConfig = JSON.parse(rawConfig || '{}');
     } catch (ex) {
         console.log(`Warning: Failed to parse ${configPath}: ${ex.message}`);
@@ -158,7 +158,9 @@ prompts([
             klett(inputs.email, inputs.passwd, inputs.deleteAllOldTempImages)
             break;
         case "allango":
-            allango(inputs.email, inputs.passwd, inputs.deleteAllOldTempImages)
+            allango(inputs.email, inputs.passwd, inputs.deleteAllOldTempImages).catch(err => {
+                console.error('Allango downloader failed:', err?.message || err);
+            });
             break;
         case "scook":
             scook(inputs.email, inputs.passwd, inputs.deleteAllOldTempImages)

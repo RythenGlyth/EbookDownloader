@@ -22,14 +22,27 @@ function logRequestError(err) {
 }
 
 function toEpochMs(value) {
-    if (typeof value === 'number') return value < 1e11 ? value * 1000 : value;
+    if (value == null || value === '') return NaN;
+    if (typeof value === 'number') {
+        if (!Number.isFinite(value)) return NaN;
+        return value < 1e11 ? value * 1000 : value;
+    }
+    if (typeof value === 'string' && /^\d+(\.\d+)?$/.test(value.trim())) {
+        const num = Number(value.trim());
+        return num < 1e11 ? num * 1000 : num;
+    }
     return Date.parse(value);
 }
 
 function getLicenseStatus(license, startOfDayMs, endOfDayMs) {
-    const list = Array.isArray(license) ? license : (license ? [license] : []);
+    const list = (Array.isArray(license) ? license : (license ? [license] : []))
+        .filter(l => l && typeof l === 'object');
     if (list.length === 0) return { active: false, tag: '(no license)' };
-    if (list.some(l => toEpochMs(l.validFrom) <= endOfDayMs && toEpochMs(l.validTo) >= startOfDayMs)) {
+    if (list.some(l => {
+        const validFromMs = toEpochMs(l.validFrom);
+        const validToMs = l.validTo == null || l.validTo === '' ? Infinity : toEpochMs(l.validTo);
+        return !Number.isNaN(validFromMs) && validFromMs <= endOfDayMs && validToMs >= startOfDayMs;
+    })) {
         return { active: true, tag: '' };
     }
     if (!list.some(l => toEpochMs(l.validFrom) <= endOfDayMs)) {
@@ -39,21 +52,24 @@ function getLicenseStatus(license, startOfDayMs, endOfDayMs) {
 }
 
 function cleanBookType(raw) {
-    if (!raw) return '';
+    if (!raw || typeof raw !== 'string') return '';
     return raw.split(/\s+mit\s+|\s+inklusive\s+/i)[0].trim();
 }
 
 function resolveBookType(book, productData, edition) {
     if (edition?.type === 'UHB') {
         const comm = (productData?.commercials || []).find(c => c.npNumber === edition.npNumber);
-        const uhbCategory = comm?.commercialCategories?.find(c => /handbuch/i.test(c.label));
+        const uhbCategory = comm?.commercialCategories?.find(c => /handbuch/i.test(c?.label));
         return uhbCategory?.label || 'Unterrichtshandbuch';
     }
     return cleanBookType(book.bookDescription || productData?.bestandteil || book.bestandteil) || book.isbn || 'Book';
 }
 
 function resolveOutDir() {
-    if (fs.existsSync('./out')) return path.resolve('./out');
+    const cwdOut = path.resolve('./out');
+    try {
+        if (fs.existsSync(cwdOut) && fs.statSync(cwdOut).isDirectory()) return cwdOut;
+    } catch (_) {}
     const baseDir = process.pkg ? path.dirname(process.execPath) : path.resolve(__dirname, '../..');
     return path.join(baseDir, 'out');
 }
@@ -68,6 +84,16 @@ function resolveUniquePdfPath(outDir, baseName) {
         finalName,
         destPath: path.join(outDir, `${finalName}.pdf`),
     };
+}
+
+async function promptDownloadAnother() {
+    const { another } = await prompts([{
+        type: 'confirm',
+        name: 'another',
+        message: 'Download another Allango book?',
+        initial: false,
+    }]);
+    return Boolean(another);
 }
 
 async function allango(email, passwd, deleteAllOldTempImages) {
@@ -90,19 +116,27 @@ async function allango(email, passwd, deleteAllOldTempImages) {
     }
 
     let keycloakData;
+    let authUrl;
     try {
         const keycloakRes = await axiosInstance.get('https://www.allango.net/keycloak-eks.json');
         keycloakData = keycloakRes.data;
+        if (
+            !keycloakData ||
+            typeof keycloakData['auth-server-url'] !== 'string' ||
+            typeof keycloakData.realm !== 'string' ||
+            !keycloakData.resource
+        ) {
+            throw new Error('Invalid Keycloak configuration received from Allango.');
+        }
+        const baseServerUrl = keycloakData['auth-server-url'].endsWith('/')
+            ? keycloakData['auth-server-url']
+            : keycloakData['auth-server-url'] + '/';
+        authUrl = baseServerUrl + 'realms/' + encodeURIComponent(keycloakData.realm);
     } catch (err) {
         logRequestError(err);
         console.log('allango keycloak loading failed - e601');
         return;
     }
-
-    const baseServerUrl = keycloakData['auth-server-url'].endsWith('/')
-        ? keycloakData['auth-server-url']
-        : keycloakData['auth-server-url'] + '/';
-    const authUrl = baseServerUrl + 'realms/' + encodeURIComponent(keycloakData.realm);
 
     let loginActionUrl;
     try {
@@ -183,7 +217,7 @@ async function allango(email, passwd, deleteAllOldTempImages) {
             }
         );
         token = tokenRes.data;
-        tokenExpiresAt = Date.now() + ((token.expires_in || 300) - 30) * 1000;
+        tokenExpiresAt = Date.now() + Math.max(0, (token.expires_in || 300) - 30) * 1000;
     } catch (err) {
         logRequestError(err);
         console.log('allango token loading failed - e605');
@@ -203,8 +237,12 @@ async function allango(email, passwd, deleteAllOldTempImages) {
                     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
                 }
             );
-            token = refreshRes.data;
-            tokenExpiresAt = Date.now() + ((token.expires_in || 300) - 30) * 1000;
+            token = {
+                ...token,
+                ...refreshRes.data,
+                refresh_token: refreshRes.data?.refresh_token || token.refresh_token,
+            };
+            tokenExpiresAt = Date.now() + Math.max(0, (token.expires_in || 300) - 30) * 1000;
         }
         return `${token.token_type} ${token.access_token}`;
     }
@@ -242,17 +280,22 @@ async function allango(email, passwd, deleteAllOldTempImages) {
     const endOfDayMs = new Date().setHours(23, 59, 59, 999);
 
     const bookChoices = products
-        .filter(item => item.npNumbers)
+        .filter(item => Array.isArray(item.npNumbers) ? item.npNumbers.length > 0 : Boolean(item.npNumbers))
         .map(item => {
             const desc = cleanBookType(item.bookDescription || item.bestandteil) || item.isbn;
             const licStatus = getLicenseStatus(item.license, startOfDayMs, endOfDayMs);
             return {
-                title: `${item.title}: ${desc} (${item.isbn}) ${licStatus.tag}`.trim(),
+                title: `${item.title || item.isbn || 'Book'}: ${desc} (${item.isbn}) ${licStatus.tag}`.trim(),
                 active: licStatus.active,
                 value: item,
             };
         })
         .sort((a, b) => (Number(b.active) - Number(a.active)) || a.title.localeCompare(b.title));
+
+    if (bookChoices.length === 0) {
+        console.log('No downloadable books found.');
+        return;
+    }
 
     let keepDownloading = true;
     while (keepDownloading) {
@@ -274,7 +317,8 @@ async function allango(email, passwd, deleteAllOldTempImages) {
         } catch (err) {
             logRequestError(err);
             console.log('allango book loading failed - e607');
-            return;
+            keepDownloading = await promptDownloadAnother();
+            continue;
         }
 
         // Eksdi license-only editions return a /null PDF asset URL.
@@ -282,8 +326,9 @@ async function allango(email, passwd, deleteAllOldTempImages) {
             .filter(ed => ed.npNumber && !ed.isLicenseOnly)
             .map(ed => {
                 const licStatus = getLicenseStatus(ed.license, startOfDayMs, endOfDayMs);
+                const editionDesc = ed.editionDescription || ed.type || ed.npNumber;
                 return {
-                    title: `${ed.type}: ${ed.editionDescription} (${ed.npNumber}) ${licStatus.tag}`.trim(),
+                    title: `${ed.type}: ${editionDesc} (${ed.npNumber}) ${licStatus.tag}`.trim(),
                     active: licStatus.active,
                     value: ed,
                 };
@@ -292,7 +337,8 @@ async function allango(email, passwd, deleteAllOldTempImages) {
 
         if (editionChoices.length === 0) {
             console.log('No downloadable PDF editions available for this book.');
-            return;
+            keepDownloading = await promptDownloadAnother();
+            continue;
         }
 
         const { edition } = await prompts([{
@@ -319,23 +365,26 @@ async function allango(email, passwd, deleteAllOldTempImages) {
         } catch (err) {
             logRequestError(err);
             console.log('allango book loading failed - e608');
-            return;
+            keepDownloading = await promptDownloadAnother();
+            continue;
         }
 
         const bookType = resolveBookType(book, productData, edition);
-        const cleanTitle = book.title.replace(/\s*-\s*Hybride Ausgabe allango$/i, '').trim();
-        const baseName = `${cleanTitle} - ${bookType} - ${edition.editionDescription}_lossless`
+        const cleanTitle = (book.title || book.isbn || 'Book').replace(/\s*-\s*Hybride Ausgabe allango$/i, '').trim();
+        const editionDesc = edition.editionDescription || edition.type || edition.npNumber;
+        const baseName = `${cleanTitle} - ${bookType} - ${editionDesc}_lossless`
             .replace(/[<>:"/\\|?*\x00-\x1F]/g, '')
             .replace(/\s+/g, ' ')
             .trim();
 
-        const outDir = resolveOutDir();
-        fs.mkdirSync(outDir, { recursive: true });
-        const { finalName, destPath } = resolveUniquePdfPath(outDir, baseName);
-        const partPath = `${destPath}.part`;
-
-        console.log('Starting download of ' + finalName);
+        let partPath;
         try {
+            const outDir = resolveOutDir();
+            fs.mkdirSync(outDir, { recursive: true });
+            const { finalName, destPath } = resolveUniquePdfPath(outDir, baseName);
+            partPath = `${destPath}.part`;
+
+            console.log('Starting download of ' + finalName);
             const pdfRes = await axiosInstance.get(pdfAssetUrl, {
                 responseType: 'stream',
                 timeout: 600000,
@@ -353,8 +402,8 @@ async function allango(email, passwd, deleteAllOldTempImages) {
                 transform(chunk, _encoding, callback) {
                     loadedBytes += chunk.length;
                     if (totalBytes > 0) {
-                        const percent = Math.floor((loadedBytes / totalBytes) * 100);
-                        if (percent >= lastReportedPercent + 10 || percent === 100) {
+                        const percent = Math.min(100, Math.floor((loadedBytes / totalBytes) * 100));
+                        if (percent >= lastReportedPercent + 10 || (percent === 100 && lastReportedPercent < 100)) {
                             console.log(`PDF download: ${percent}%`);
                             lastReportedPercent = percent;
                         }
@@ -372,20 +421,15 @@ async function allango(email, passwd, deleteAllOldTempImages) {
             console.log(`Downloaded ${finalName}.pdf`);
         } catch (err) {
             try {
-                if (fs.existsSync(partPath)) fs.unlinkSync(partPath);
+                if (partPath && fs.existsSync(partPath)) fs.unlinkSync(partPath);
             } catch (_) {}
             logRequestError(err);
             console.log('allango pdf loading failed - e608');
-            return;
+            keepDownloading = await promptDownloadAnother();
+            continue;
         }
 
-        const { another } = await prompts([{
-            type: 'confirm',
-            name: 'another',
-            message: 'Download another Allango book?',
-            initial: false,
-        }]);
-        keepDownloading = Boolean(another);
+        keepDownloading = await promptDownloadAnother();
     }
 }
 
