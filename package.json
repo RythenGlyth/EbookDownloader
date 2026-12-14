@@ -17,6 +17,9 @@
   "devDependencies": {
     "@yao-pkg/pkg": "^6.20.0"
   },
+  "overrides": {
+    "http-cookie-agent": "8.0.0"
+  },
   "bin": "EbookDownloader.js",
   "pkg": {
     "assets": [

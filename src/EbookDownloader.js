@@ -40,6 +40,24 @@ const scook = require('./downloader/scook')
 const cornelsench = require('./downloader/cornelsench')
 const helbling = require('./downloader/helbling')
 
+function resolveConfigPath() {
+    const cwdConfig = path.resolve('./config.json');
+    if (fs.existsSync(cwdConfig)) return cwdConfig;
+    const baseDir = process.pkg ? path.dirname(process.execPath) : path.resolve(__dirname, '..');
+    return path.join(baseDir, 'config.json');
+}
+
+const configPath = resolveConfigPath();
+let savedConfig = {};
+if (fs.existsSync(configPath)) {
+    try {
+        const rawConfig = fs.readFileSync(configPath, 'utf-8').replace(/^\uFEFF/, '').trim();
+        savedConfig = JSON.parse(rawConfig || '{}');
+    } catch (ex) {
+        console.log(`Warning: Failed to parse ${configPath}: ${ex.message}`);
+    }
+}
+
 prompts([
     {
         type: 'select',
@@ -95,12 +113,20 @@ prompts([
     {
         type: (prev, values) => values.publisher == "book2look" ? null : 'text',
         name: 'email',
-        message: (prev, values) => values.publisher == "cornelsen" ? "Name (Empty to read from config.json)" : 'Email (Empty to read from config.json)'
+        message: (prev, values) => {
+            const label = values.publisher == "cornelsen" ? "Name" : "Email";
+            const savedEmail = savedConfig?.[values.publisher]?.email;
+            return savedEmail
+                ? `${label} (Press Enter to use config.json: ${savedEmail})`
+                : `${label} (Empty to read from config.json)`;
+        }
     },
     {
         type: (prev, values) => values.publisher == 'book2look' ? null : 'password',
         name: 'passwd',
-        message: "Password (Empty to read from config.json)",
+        message: (prev, values) => savedConfig?.[values.publisher]?.passwd
+            ? "Password (Press Enter to use saved password from config.json)"
+            : "Password (Empty to read from config.json)",
     },
     {
         type: 'confirm',
@@ -108,12 +134,21 @@ prompts([
         message: "Overwrite old temp files",
         initial: true
     }
-]).then(inputs => {
-    try {
-        const config = JSON.parse(fs.readFileSync("./config.json", "utf-8") ?? "{}")
-        inputs.email = inputs.email || config?.[inputs.publisher]?.email;
-        inputs.passwd = inputs.passwd || config?.[inputs.publisher]?.passwd;
-    } catch(ex) {}
+], {
+    onCancel: () => {
+        process.exit(0);
+    }
+}).then(inputs => {
+    if (!inputs.publisher) return;
+    const publisherConfig = savedConfig?.[inputs.publisher];
+    if (!inputs.email && publisherConfig?.email) {
+        inputs.email = publisherConfig.email;
+        console.log(`Using saved email from config.json for ${inputs.publisher}`);
+    }
+    if (!inputs.passwd && publisherConfig?.passwd) {
+        inputs.passwd = publisherConfig.passwd;
+        console.log(`Using saved password from config.json for ${inputs.publisher}`);
+    }
 
     switch (inputs.publisher) {
         case "cornelsen":
@@ -123,7 +158,9 @@ prompts([
             klett(inputs.email, inputs.passwd, inputs.deleteAllOldTempImages)
             break;
         case "allango":
-            allango(inputs.email, inputs.passwd, inputs.deleteAllOldTempImages)
+            allango(inputs.email, inputs.passwd, inputs.deleteAllOldTempImages).catch(err => {
+                console.error('Allango downloader failed:', err?.message || err);
+            });
             break;
         case "scook":
             scook(inputs.email, inputs.passwd, inputs.deleteAllOldTempImages)
